@@ -59,11 +59,16 @@ namespace Oyasumi
         readonly WorkBoardView board;
         readonly RgbBar rgb;
         readonly LinksBar links;
+        readonly Label memoLabel;
+        readonly TextBox memo;
+        readonly System.Windows.Forms.Timer memoSave;
+        readonly PhoneView phones;
         readonly NotifyIcon tray;
         readonly Label updBtn;
         readonly System.Windows.Forms.Timer updTimer;
         string latestVersion;
-        bool updating;
+        bool updating, updatePending;
+        bool AutoUpdate { get { return !Store.Exists("no_auto_update.txt"); } }
         bool trayTipShown;
         readonly System.Windows.Forms.Timer boardTimer;
         int boardBusy;
@@ -157,6 +162,31 @@ namespace Oyasumi
             links.SizeChanged += (s, e) => Relayout();
             Controls.Add(links);
 
+            // メモ欄 (打つと自動で保存)
+            memoLabel = new Label { Text = "メモ（自動で保存）", Font = new Font("Yu Gothic UI", 8.5f), ForeColor = Color.FromArgb(150, 155, 170), AutoSize = false, Size = new Size(292, 16), Location = new Point(14, 230) };
+            memo = new TextBox
+            {
+                Multiline = true, ScrollBars = ScrollBars.Vertical, AcceptsReturn = true, WordWrap = true,
+                BackColor = Color.FromArgb(38, 41, 50), ForeColor = Color.FromArgb(230, 232, 238), BorderStyle = BorderStyle.FixedSingle,
+                Font = new Font("Yu Gothic UI", 9.5f), Location = new Point(14, 248), Size = new Size(292, 84),
+            };
+            try
+            {
+                var mp = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "memo.txt");
+                if (File.Exists(mp)) memo.Text = File.ReadAllText(mp, Encoding.UTF8);
+            }
+            catch { }
+            memoSave = new System.Windows.Forms.Timer { Interval = 1000 };
+            memoSave.Tick += (s, e) => { memoSave.Stop(); SaveMemo(); };
+            memo.TextChanged += (s, e) => { memoSave.Stop(); memoSave.Start(); };
+            Controls.Add(memoLabel);
+            Controls.Add(memo);
+
+            // 旧PCにつないだ収集用スマホの様子
+            phones = new PhoneView { Location = new Point(14, 340), Width = 292 };
+            phones.HeightChanged += Relayout;
+            Controls.Add(phones);
+
             // AIの作業状況 (【状態】行の一覧)
             board = new WorkBoardView { Location = new Point(14, 230), Width = 292 };
             board.HeightChanged += Relayout;
@@ -190,12 +220,21 @@ namespace Oyasumi
             autoStart.Click += (s, e) => AutoStart.Set(!AutoStart.IsOn());
             menu.Items.Add(autoStart);
             menu.Items.Add("更新を確認する（いまの版 " + Updater.Version + "）", null, (s, e) => CheckUpdateAsync(true));
+            var autoUpd = new ToolStripMenuItem("新しい版が出たら自動で更新する");
+            autoUpd.Click += (s, e) =>
+            {
+                if (AutoUpdate) Store.Save("no_auto_update.txt", new[] { "off" });
+                else try { File.Delete(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "no_auto_update.txt")); } catch { }
+            };
+            menu.Opening += (s, e) => autoUpd.Checked = AutoUpdate;
+            menu.Items.Add(autoUpd);
             menu.Opening += (s, e) => autoStart.Checked = AutoStart.IsOn();
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("終了", null, (s, e) => Close());
             ContextMenuStrip = menu;
             foreach (Control c in Controls) c.ContextMenuStrip = menu;
             board.ContextMenuStrip = null; board.PanelMenu = menu;   // 一覧は行ごとのメニューを出す
+            memo.ContextMenuStrip = null;                            // メモ欄はふつうのコピー・貼り付けメニュー
             links.ContextMenuStrip = menu;
 
             // タスクバー右下のアイコン (小さくしたときの戻り口)
@@ -220,6 +259,15 @@ namespace Oyasumi
 
             night = new NightController(this);
             night.StatusChanged += msg => SetStatus(msg);
+            // 夜のあいだに見つかった更新は、戻ってから少し待って入れる
+            night.Exited += () =>
+            {
+                if (!updatePending) return;
+                updatePending = false;
+                var t = new System.Windows.Forms.Timer { Interval = 60000 };
+                t.Tick += (s2, e2) => { t.Stop(); t.Dispose(); CheckUpdateAsync(false); };
+                t.Start();
+            };
             sleepButton.Click += (s, e) => StartNight();
 
             LoadPosition();
@@ -262,6 +310,13 @@ namespace Oyasumi
                     {
                         latestVersion = latest;
                         updBtn.Visible = latest != null;
+                        if (latest != null && !manual && AutoUpdate)
+                        {
+                            if (night.IsActive) { updatePending = true; return; }   // 夜が明けてから入れる
+                            try { tray.ShowBalloonTip(4000, "おやすみパネル", "新しい版 " + latest + " に自動で更新します。", ToolTipIcon.Info); } catch { }
+                            StartUpdate(false);
+                            return;
+                        }
                         if (latest != null) SetStatus("新しい版 " + latest + " があります（右上の「↑ 更新」）");
                         else if (manual) SetStatus(err != null ? "更新を確認できません (" + err + ")" : "最新の版です（" + Updater.Version + "）");
                         if (manual && latest != null) StartUpdate(true);
@@ -293,13 +348,21 @@ namespace Oyasumi
 
         void Relayout()
         {
-            if (rgb == null || links == null || board == null) return;
+            if (rgb == null || links == null || board == null || memo == null || phones == null) return;
             int y = 130;
             rgb.Top = y; y = rgb.Bottom + 6;
             links.Top = y; y = links.Bottom + 2;
+            memoLabel.Top = y; y = memoLabel.Bottom + 2;
+            memo.Top = y; y = memo.Bottom + 8;
+            phones.Top = y; y = phones.Bottom + 2;
             board.Top = y;
             ClientSize = new Size(ClientSize.Width, board.Bottom + 10);
             Invalidate();
+        }
+
+        void SaveMemo()
+        {
+            try { File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "memo.txt"), memo.Text, new UTF8Encoding(true)); } catch { }
         }
 
         void HideToTray()
@@ -354,6 +417,13 @@ namespace Oyasumi
 
         void RefreshBoardAsync()
         {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                PhoneStatus.Result pr;
+                try { pr = PhoneStatus.Read(); } catch (Exception ex) { pr = new PhoneStatus.Result { Note = "スマホの様子を読めません (" + ex.Message + ")" }; }
+                if (IsDisposed || closing) return;
+                try { BeginInvoke((Action)(() => phones.SetData(pr))); } catch { }
+            });
             if (Interlocked.Exchange(ref boardBusy, 1) == 1) return;
             ThreadPool.QueueUserWorkItem(_ =>
             {
@@ -419,6 +489,12 @@ namespace Oyasumi
             {
                 night.OnPowerBroadcast(m.WParam, m.LParam);
             }
+            else if (m.Msg == Native.WM_MOUSEACTIVATE && memo != null && memo.RectangleToScreen(memo.ClientRectangle).Contains(Cursor.Position))
+            {
+                // メモ欄だけは文字を打てるようにパネルを選べる状態にする
+                m.Result = (IntPtr)1; // MA_ACTIVATE
+                return;
+            }
             else if (m.Msg == Native.WM_MOUSEACTIVATE)
             {
                 // クリックしても前面に出さない
@@ -446,6 +522,7 @@ namespace Oyasumi
         {
             closing = true;
             boardTimer.Stop();
+            memoSave.Stop(); SaveMemo();
             tray.Visible = false;
             tray.Dispose();
             if (night.IsActive) night.Exit();
@@ -568,7 +645,7 @@ namespace Oyasumi
     // ---------------------------------------------------------------- 自動更新 (GitHub から最新版を取ってきて入れ替える)
     static class Updater
     {
-        public const string Version = "2026.12.14.2";   // 新しい版を出すたびに上げる (version.txt と同じにする)
+        public const string Version = "2026.12.14.3";   // 新しい版を出すたびに上げる (version.txt と同じにする)
         const string RawBase = "https://raw.githubusercontent.com/AIuseapp/oyasumi-panel/main/";
         static readonly string[] Files = { "Oyasumi.cs", "install.ps1", "uninstall.ps1", "Oyasumi.ico" };
 
@@ -901,6 +978,107 @@ namespace Oyasumi
         }
     }
 
+    // ---------------------------------------------------------------- 収集用スマホの様子
+    // 旧PCの status_board.py が OneDrive\作業状況\スマホ状況.json に書くものを読む (作業状況.html と同じフォルダ)。形式:
+    // {"updated":"2026-12-14T11:00:00+09:00","phones":[{"name":"AQUOS","level":"ok|warn|ng","state":"収集中","detail":"11:58 最後の記録"}]}
+    static class PhoneStatus
+    {
+        public class Phone { public string Name, Level, State, Detail; }
+        public class Result { public List<Phone> Phones = new List<Phone>(); public string Note; }
+        public const string FileName = "スマホ状況.json";
+
+        public static Result Read()
+        {
+            var r = new Result();
+            var html = WorkBoard.FindOldPcFile();
+            var file = html != null ? Path.Combine(Path.GetDirectoryName(html), FileName) : null;
+            if (file == null || !File.Exists(file)) { r.Note = "スマホ: 旧PCからの知らせがまだありません"; return r; }
+            string text;
+            using (var f = new StreamReader(new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete), Encoding.UTF8))
+                text = f.ReadToEnd();
+            var o = new JavaScriptSerializer().DeserializeObject(text) as Dictionary<string, object>;
+            if (o == null) { r.Note = "スマホ: 知らせの形式が読めません"; return r; }
+            object arr;
+            if (o.TryGetValue("phones", out arr) && arr is object[])
+                foreach (var x in (object[])arr)
+                {
+                    var d = x as Dictionary<string, object>;
+                    if (d == null) continue;
+                    r.Phones.Add(new Phone { Name = S(d, "name") ?? "スマホ", Level = S(d, "level") ?? "", State = S(d, "state") ?? "", Detail = S(d, "detail") ?? "" });
+                }
+            // 旧PCが書くのをやめていないか (止まっていたら、中身は古い)
+            DateTime upd;
+            var u = S(o, "updated");
+            var age = u != null && DateTime.TryParse(u, null, System.Globalization.DateTimeStyles.RoundtripKind, out upd)
+                ? DateTime.Now - upd.ToLocalTime() : DateTime.Now - File.GetLastWriteTime(file);
+            if (age.TotalMinutes > 10) r.Note = "スマホの知らせが" + (int)age.TotalMinutes + "分前で止まっています（旧PCを確認）";
+            return r;
+        }
+
+        static string S(Dictionary<string, object> d, string k) { object v; return d.TryGetValue(k, out v) && v != null ? v.ToString() : null; }
+    }
+
+    class PhoneView : Control
+    {
+        PhoneStatus.Result data;
+        public event Action HeightChanged;
+        const int RowH = 20, HeadH = 20;
+
+        public PhoneView()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Color.FromArgb(28, 30, 36);
+            Height = HeadH + 18;
+        }
+
+        public void SetData(PhoneStatus.Result r)
+        {
+            data = r;
+            int h = HeadH + r.Phones.Count * RowH + (r.Note != null ? 18 : 0) + 2;
+            if (h != Height) { Height = h; if (HeightChanged != null) HeightChanged(); }
+            Invalidate();
+        }
+
+        static Color LevelColor(string level)
+        {
+            switch ((level ?? "").ToLowerInvariant())
+            {
+                case "ok": return WorkBoard.Green;
+                case "warn": return WorkBoard.Yellow;
+                case "ng": return WorkBoard.Red;
+                default: return WorkBoard.Gray;
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(BackColor);
+            var sub = Color.FromArgb(150, 155, 170);
+            using (var pen = new Pen(Color.FromArgb(55, 58, 68))) g.DrawLine(pen, 0, 2, Width, 2);
+            using (var small = new Font("Yu Gothic UI", 8.5f))
+            using (var bold = new Font("Yu Gothic UI", 9.5f, FontStyle.Bold))
+            {
+                TextRenderer.DrawText(g, "収集用スマホ（旧PC）", small, new Point(0, 4), sub);
+                if (data == null) return;
+                int y = HeadH;
+                foreach (var p in data.Phones)
+                {
+                    var c = LevelColor(p.Level);
+                    using (var b = new SolidBrush(c)) g.FillEllipse(b, 10, y + 5, 10, 10);
+                    TextRenderer.DrawText(g, p.Name, bold, new Point(26, y), ForeColor);
+                    int nx = 26 + TextRenderer.MeasureText(p.Name, bold).Width + 4;
+                    var stSize = TextRenderer.MeasureText(p.State, small);
+                    TextRenderer.DrawText(g, p.State, small, new Point(nx, y + 2), c);
+                    TextRenderer.DrawText(g, p.Detail, small, new Rectangle(nx + stSize.Width + 4, y + 2, Width - nx - stSize.Width - 4, 18), sub, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    y += RowH;
+                }
+                if (data.Note != null) TextRenderer.DrawText(g, data.Note, small, new Rectangle(0, y, Width, 18), data.Phones.Count > 0 ? WorkBoard.Yellow : sub, TextFormatFlags.EndEllipsis);
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- AIの作業状況
     // 各チャットが返事の最後に書く「【状態】作業中｜担当: 競馬｜進捗 3/5｜説明」の行だけを読む (AIは使わない)。
     //  - このPCのチャット: %USERPROFILE%\.claude\projects\*\*.jsonl を直接読む
@@ -1137,7 +1315,7 @@ namespace Oyasumi
         }
 
         // 探す順: exe と同じフォルダの board_path.txt に書いた場所 → OneDrive\作業状況 (共有フォルダのショートカットも可)
-        static string FindOldPcFile()
+        internal static string FindOldPcFile()
         {
             var cands = new List<string>();
             try
@@ -1303,6 +1481,7 @@ namespace Oyasumi
     {
         readonly Form owner;
         public event Action<string> StatusChanged;
+        public event Action Exited;
         public bool IsActive { get; private set; }
 
         IntPtr kbHook = IntPtr.Zero, mouseHook = IntPtr.Zero;
@@ -1363,6 +1542,7 @@ namespace Oyasumi
             Native.SetThreadExecutionState(Native.ES_CONTINUOUS);
             MonitorOn();
             Status("おかえりなさい ・ 元に戻しています…");
+            if (Exited != null) Exited();
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
