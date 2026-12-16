@@ -646,7 +646,7 @@ namespace Oyasumi
     // ---------------------------------------------------------------- 自動更新 (GitHub から最新版を取ってきて入れ替える)
     static class Updater
     {
-        public const string Version = "2026.12.16.1";   // 新しい版を出すたびに上げる (version.txt と同じにする)
+        public const string Version = "2026.12.16.2";   // 新しい版を出すたびに上げる (version.txt と同じにする)
         const string RawBase = "https://raw.githubusercontent.com/AIuseapp/oyasumi-panel/main/";
         static readonly string[] Files = { "Oyasumi.cs", "install.ps1", "uninstall.ps1", "Oyasumi.ico" };
 
@@ -1125,6 +1125,15 @@ namespace Oyasumi
             var notes = new List<string>();
             try { ReadLocal(r.Rows); } catch (Exception ex) { notes.Add("このPC: " + ex.Message); }
             try { var n = ReadOldPc(r.Rows); if (n != null) notes.Add(n); } catch (Exception ex) { notes.Add("旧PC: " + ex.Message); }
+            // 同じ名前のチャットが何行もあるとき (予約作業が回るたびに新しいチャットができる等) は、いちばん新しい1行だけ残す
+            var newest = new Dictionary<string, Row>();
+            foreach (var row in r.Rows)
+            {
+                var k = row.Source + "|" + row.Name;
+                Row cur;
+                if (!newest.TryGetValue(k, out cur) || row.Updated > cur.Updated) newest[k] = row;
+            }
+            r.Rows = new List<Row>(newest.Values);
             r.Rows.Sort((a, b) => a.Rank != b.Rank ? a.Rank.CompareTo(b.Rank) : b.Updated.CompareTo(a.Updated));
             if (notes.Count > 0) r.Note = string.Join(" / ", notes.ToArray());
             return r;
@@ -1343,7 +1352,7 @@ namespace Oyasumi
     // 作業状況の一覧 (パネルの下半分)
     class WorkBoardView : Control
     {
-        const int MaxRows = 10, RowH = 26, HeadH = 26;
+        const int MaxRows = 8, RowH = 40, HeadH = 26;
         WorkBoard.Result data, raw;
         DateTime refreshedAt;
         bool refreshing;
@@ -1367,8 +1376,7 @@ namespace Oyasumi
             anim.Tick += (s, e) =>
             {
                 pulse = (pulse + 1) % 4;
-                if (data != null && data.Rows.Exists(r => r.Rank == 0)) Invalidate();
-                else if (refreshing) Invalidate(RefreshRect);
+                if (refreshing) Invalidate(RefreshRect);
             };
             anim.Start();
         }
@@ -1499,16 +1507,17 @@ namespace Oyasumi
                 for (int i = 0; i < Math.Min(MaxRows, data.Rows.Count); i++, y += RowH)
                 {
                     var r = data.Rows[i];
-                    var rect = new Rectangle(0, y + 1, Width, RowH - 3);
-                    // 行全体を状態の色で塗る (作業中は濃く、完了は薄く)
-                    int alpha = r.Rank == 0 ? (pulse % 2 == 0 ? 120 : 80) : r.Rank == 1 ? 95 : r.Rank == 2 ? 45 : 30;
-                    if (i == hoverRow) alpha = Math.Min(255, alpha + 40);
-                    using (var b = new SolidBrush(Color.FromArgb(alpha, r.Color))) g.FillRectangle(b, rect);
-                    using (var b = new SolidBrush(r.Color)) g.FillRectangle(b, 0, y + 1, 5, RowH - 3);
-                    var label = r.Rank == 0 ? "作業中" + new string('・', pulse % 3 + 1) : r.Shown == "不明" ? "状態不明" : r.Shown;
-                    TextRenderer.DrawText(g, label, bold, new Rectangle(Width - 70, y + 1, 66, RowH - 3), Color.White, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
-                    var name = r.Name + (r.Source == "旧PC" ? "（旧PC）" : "");
-                    TextRenderer.DrawText(g, name, norm, new Rectangle(12, y + 1, Width - 12 - 74, RowH - 3), Color.White, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter);
+                    if (i == hoverRow) using (var hb = new SolidBrush(Color.FromArgb(40, 44, 56))) g.FillRectangle(hb, 0, y, Width, RowH - 2);
+                    using (var b = new SolidBrush(r.Color))
+                    {
+                        g.FillRectangle(b, 0, y + 2, 4, RowH - 6);
+                        g.FillEllipse(b, 10, y + 6, 10, 10);
+                    }
+                    var stTxt = r.Label + (r.Source == "旧PC" ? " ・旧PC" : "");
+                    var stSize = TextRenderer.MeasureText(stTxt, small);
+                    TextRenderer.DrawText(g, stTxt, small, new Rectangle(Width - stSize.Width, y + 2, stSize.Width, 18), r.Color, TextFormatFlags.Right);
+                    TextRenderer.DrawText(g, r.Name, bold, new Rectangle(26, y + 1, Width - 30 - stSize.Width, 20), ForeColor, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    TextRenderer.DrawText(g, r.Desc, norm, new Rectangle(26, y + 19, Width - 26, 18), sub, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                 }
                 if (data.Rows.Count > MaxRows) { TextRenderer.DrawText(g, "ほか " + (data.Rows.Count - MaxRows) + "件（右クリックで不要な行を隠せます）", small, new Point(0, y), sub); y += 16; }
                 if (data.Rows.Count == 0 && data.Note == null) TextRenderer.DrawText(g, hidden.Count > 0 ? "表示する行なし（右クリックで隠した行を戻せます）" : "直近3日の記録なし", small, new Point(0, y), sub);
