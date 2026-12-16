@@ -190,6 +190,7 @@ namespace Oyasumi
             // AIの作業状況 (【状態】行の一覧)
             board = new WorkBoardView { Location = new Point(14, 230), Width = 292 };
             board.HeightChanged += Relayout;
+            board.RefreshRequested += RefreshBoardAsync;
             Controls.Add(board);
             Relayout();
             boardTimer = new System.Windows.Forms.Timer { Interval = 60000 };
@@ -645,7 +646,7 @@ namespace Oyasumi
     // ---------------------------------------------------------------- 自動更新 (GitHub から最新版を取ってきて入れ替える)
     static class Updater
     {
-        public const string Version = "2026.12.14.3";   // 新しい版を出すたびに上げる (version.txt と同じにする)
+        public const string Version = "2026.12.16.1";   // 新しい版を出すたびに上げる (version.txt と同じにする)
         const string RawBase = "https://raw.githubusercontent.com/AIuseapp/oyasumi-panel/main/";
         static readonly string[] Files = { "Oyasumi.cs", "install.ps1", "uninstall.ps1", "Oyasumi.ico" };
 
@@ -1342,8 +1343,15 @@ namespace Oyasumi
     // 作業状況の一覧 (パネルの下半分)
     class WorkBoardView : Control
     {
-        const int MaxRows = 8, RowH = 40, HeadH = 22;
+        const int MaxRows = 10, RowH = 26, HeadH = 26;
         WorkBoard.Result data, raw;
+        DateTime refreshedAt;
+        bool refreshing;
+        int pulse;                                   // 作業中の行の点滅
+        int hoverRow = -1;
+        readonly System.Windows.Forms.Timer anim = new System.Windows.Forms.Timer { Interval = 500 };
+        public event Action RefreshRequested;
+        Rectangle RefreshRect { get { return new Rectangle(Width - 64, 2, 64, 20); } }
         readonly ToolTip tip = new ToolTip();
         readonly HashSet<string> hidden = new HashSet<string>(Store.Lines("hidden.txt"));
         public ContextMenuStrip PanelMenu;
@@ -1356,7 +1364,33 @@ namespace Oyasumi
             BackColor = Color.FromArgb(28, 30, 36);
             Height = HeadH + 4;
             Cursor = Cursors.Hand;
+            anim.Tick += (s, e) =>
+            {
+                pulse = (pulse + 1) % 4;
+                if (data != null && data.Rows.Exists(r => r.Rank == 0)) Invalidate();
+                else if (refreshing) Invalidate(RefreshRect);
+            };
+            anim.Start();
         }
+
+        public void MarkRefreshing() { refreshing = true; Invalidate(RefreshRect); }
+
+        // 行にマウスを乗せると、そのチャットの説明が出る
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            int i = RowAt(e.Y);
+            if (i == hoverRow) return;
+            hoverRow = i;
+            if (i >= 0)
+            {
+                var r = data.Rows[i];
+                tip.SetToolTip(this, r.Name + "（" + r.Source + "）\n" + r.Label + "\n" + r.Desc + "\n" + r.Meta + "\n\nクリックで Claude を開く");
+            }
+            else tip.SetToolTip(this, RefreshRect.Contains(e.Location) ? "作業状況を今すぐ読み直す（前回 " + refreshedAt.ToString("H:mm:ss") + "）" : "");
+            Invalidate();
+        }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hoverRow = -1; Invalidate(); }
 
         // 行をクリック → Claude のアプリを前に出す (起動していなければブラウザで Claude Code を開く)
         int RowAt(int y)
@@ -1369,6 +1403,12 @@ namespace Oyasumi
         protected override void OnMouseClick(MouseEventArgs e)
         {
             base.OnMouseClick(e);
+            if (e.Button == MouseButtons.Left && RefreshRect.Contains(e.Location))
+            {
+                MarkRefreshing();
+                if (RefreshRequested != null) RefreshRequested();
+                return;
+            }
             int i = RowAt(e.Y);
             if (e.Button == MouseButtons.Left && i >= 0) { OpenClaude(); return; }
             if (e.Button != MouseButtons.Right) return;
@@ -1415,12 +1455,12 @@ namespace Oyasumi
             var r = new WorkBoard.Result { Note = all.Note };
             foreach (var row in all.Rows) if (!hidden.Contains(Key(row))) r.Rows.Add(row);
             data = r;
+            refreshedAt = DateTime.Now;
+            refreshing = false;
+            hoverRow = -1;
             int shown = Math.Min(MaxRows, r.Rows.Count);
             int h = HeadH + shown * RowH + (r.Note != null ? 18 : 0) + (r.Rows.Count > MaxRows ? 16 : 0) + 4;
             if (h != Height) { Height = h; if (HeightChanged != null) HeightChanged(); }
-            var sb = new StringBuilder();
-            foreach (var row in r.Rows) sb.Append("● ").Append(row.Name).Append(" [").Append(row.Source).Append("] ").Append(row.Label).Append("\n   ").Append(row.Desc).Append("\n");
-            tip.SetToolTip(this, sb.ToString());
             Invalidate();
         }
 
@@ -1446,24 +1486,31 @@ namespace Oyasumi
                 x += Draw(g, "AIの作業状況　", small, x, 6, sub);
                 x += Draw(g, "● " + red + "  ", small, x, 6, WorkBoard.Red);
                 x += Draw(g, "● " + yellow + "  ", small, x, 6, WorkBoard.Yellow);
-                Draw(g, "● " + green, small, x, 6, WorkBoard.Green);
+                x += Draw(g, "● " + green + "  ", small, x, 6, WorkBoard.Green);
+                Draw(g, refreshedAt.ToString("H:mm"), small, x, 6, sub);
+
+                // 右上の「⟳ 更新」ボタン
+                var rr = RefreshRect;
+                using (var b = new SolidBrush(Color.FromArgb(60, 66, 110))) g.FillRectangle(b, rr);
+                var spin = new[] { "◐", "◓", "◑", "◒" };
+                TextRenderer.DrawText(g, refreshing ? spin[pulse] + " 読込中" : "⟳ 更新", small, rr, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
 
                 int y = HeadH;
                 for (int i = 0; i < Math.Min(MaxRows, data.Rows.Count); i++, y += RowH)
                 {
                     var r = data.Rows[i];
-                    using (var b = new SolidBrush(r.Color))
-                    {
-                        g.FillRectangle(b, 0, y + 2, 4, RowH - 6);
-                        g.FillEllipse(b, 10, y + 6, 10, 10);
-                    }
-                    var stTxt = r.Label + (r.Source == "旧PC" ? " ・旧PC" : "");
-                    var stSize = TextRenderer.MeasureText(stTxt, small);
-                    TextRenderer.DrawText(g, stTxt, small, new Rectangle(Width - stSize.Width, y + 2, stSize.Width, 18), r.Color, TextFormatFlags.Right);
-                    TextRenderer.DrawText(g, r.Name, bold, new Rectangle(26, y + 1, Width - 30 - stSize.Width, 20), ForeColor, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-                    TextRenderer.DrawText(g, r.Desc, norm, new Rectangle(26, y + 19, Width - 26, 18), sub, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    var rect = new Rectangle(0, y + 1, Width, RowH - 3);
+                    // 行全体を状態の色で塗る (作業中は濃く、完了は薄く)
+                    int alpha = r.Rank == 0 ? (pulse % 2 == 0 ? 120 : 80) : r.Rank == 1 ? 95 : r.Rank == 2 ? 45 : 30;
+                    if (i == hoverRow) alpha = Math.Min(255, alpha + 40);
+                    using (var b = new SolidBrush(Color.FromArgb(alpha, r.Color))) g.FillRectangle(b, rect);
+                    using (var b = new SolidBrush(r.Color)) g.FillRectangle(b, 0, y + 1, 5, RowH - 3);
+                    var label = r.Rank == 0 ? "作業中" + new string('・', pulse % 3 + 1) : r.Shown == "不明" ? "状態不明" : r.Shown;
+                    TextRenderer.DrawText(g, label, bold, new Rectangle(Width - 70, y + 1, 66, RowH - 3), Color.White, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+                    var name = r.Name + (r.Source == "旧PC" ? "（旧PC）" : "");
+                    TextRenderer.DrawText(g, name, norm, new Rectangle(12, y + 1, Width - 12 - 74, RowH - 3), Color.White, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter);
                 }
-                if (data.Rows.Count > MaxRows) { TextRenderer.DrawText(g, "ほか " + (data.Rows.Count - MaxRows) + "件 (マウスを乗せると全部出ます)", small, new Point(0, y), sub); y += 16; }
+                if (data.Rows.Count > MaxRows) { TextRenderer.DrawText(g, "ほか " + (data.Rows.Count - MaxRows) + "件（右クリックで不要な行を隠せます）", small, new Point(0, y), sub); y += 16; }
                 if (data.Rows.Count == 0 && data.Note == null) TextRenderer.DrawText(g, hidden.Count > 0 ? "表示する行なし（右クリックで隠した行を戻せます）" : "直近3日の記録なし", small, new Point(0, y), sub);
                 if (data.Note != null) TextRenderer.DrawText(g, data.Note, small, new Rectangle(0, y, Width, 18), WorkBoard.Yellow, TextFormatFlags.EndEllipsis);
             }
