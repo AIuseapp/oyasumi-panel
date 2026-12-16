@@ -662,7 +662,7 @@ namespace Oyasumi
     // ---------------------------------------------------------------- 自動更新 (GitHub から最新版を取ってきて入れ替える)
     static class Updater
     {
-        public const string Version = "2026.12.16.4";   // 新しい版を出すたびに上げる (version.txt と同じにする)
+        public const string Version = "2026.12.16.5";   // 新しい版を出すたびに上げる (version.txt と同じにする)
         const string RawBase = "https://raw.githubusercontent.com/AIuseapp/oyasumi-panel/main/";
         static readonly string[] Files = { "Oyasumi.cs", "install.ps1", "uninstall.ps1", "Oyasumi.ico" };
 
@@ -1299,13 +1299,16 @@ namespace Oyasumi
                 if (line.Contains("\"isSidechain\":true")) continue;
                 if (line.Contains("\"type\":\"assistant\""))
                 {
-                    pending += Count(line, "\"run_in_background\":true");
-                    // サブエージェントは既定で裏で動く（run_in_background:false のときだけ待つ）
-                    int agents = Count(line, "\"name\":\"Agent\"") + Count(line, "\"name\":\"Task\"");
-                    pending += Math.Max(0, agents - Count(line, "\"run_in_background\":false"));
+                    // 裏で動かすコマンド
+                    pending += Count(line, "\"name\":\"Bash\"") > 0 ? Count(line, "\"run_in_background\":true") : 0;
                 }
                 else if (line.Contains("\"type\":\"user\""))
+                {
+                    // サブエージェントは、結果が「async_launched」（裏で開始）のときだけ数える。
+                    // その場で終わったもの（status=completed）は数えない（12/16 旧PCで見つけた誤り: 4時間前のチャットが赤になった）
+                    pending += Count(line, "\"status\":\"async_launched\"");
                     pending = Math.Max(0, pending - Count(line, "<task-notification>"));
+                }
             }
             return pending;
         }
