@@ -232,6 +232,7 @@ namespace Oyasumi
             menu.Items.Add(orderMenu);
             menu.Items.Add("作業状況を今すぐ更新", null, (s, e) => RefreshBoardAsync());
             menu.Items.Add("Claudeを開く", null, (s, e) => WorkBoardView.OpenClaude());
+            menu.Items.Add("このPCの全チャットに状態の行を書かせる…", null, (s, e) => StatusRule.AskAndAdd());
             var autoStart = new ToolStripMenuItem("PC起動時に自動で出す");
             autoStart.Click += (s, e) => AutoStart.Set(!AutoStart.IsOn());
             menu.Items.Add(autoStart);
@@ -661,7 +662,7 @@ namespace Oyasumi
     // ---------------------------------------------------------------- 自動更新 (GitHub から最新版を取ってきて入れ替える)
     static class Updater
     {
-        public const string Version = "2026.12.16.3";   // 新しい版を出すたびに上げる (version.txt と同じにする)
+        public const string Version = "2026.12.16.4";   // 新しい版を出すたびに上げる (version.txt と同じにする)
         const string RawBase = "https://raw.githubusercontent.com/AIuseapp/oyasumi-panel/main/";
         static readonly string[] Files = { "Oyasumi.cs", "install.ps1", "uninstall.ps1", "Oyasumi.ico" };
 
@@ -1100,6 +1101,41 @@ namespace Oyasumi
     //  - このPCのチャット: %USERPROFILE%\.claude\projects\*\*.jsonl を直接読む
     //  - 旧PCのチャット: 旧PCの予約作業 ClaudeStatusBoard が OneDrive\作業状況\作業状況.html に2分ごとに書くものを読む
     // 色: 作業中/動いている = 赤、返事待ち = 黄、完了 = 緑、状態行なし = 灰
+    // このPCの Claude Code 共通ルール (%USERPROFILE%\.claude\CLAUDE.md) に「返事の最後に【状態】行を書く」を足す。
+    // ここに書くと、これから作るチャットも含めて、このPCの全チャットに効く。
+    static class StatusRule
+    {
+        public const string Text =
+            "\r\n## 作業状況の報告（おやすみパネル用）\r\n" +
+            "- 返事の最後に必ず次の1行を書く（おやすみパネルがこの行を読んで色分けする）:\r\n" +
+            "  【状態】作業中｜担当: このチャットの担当｜進捗 3/5｜短い説明\r\n" +
+            "- 状態は 作業中（まだ続けて作業する）／返事待ち（返事や確認を待っている）／完了（頼まれたことが終わった）のどれか1つ。進捗は省略してよい。\r\n";
+
+        public static void AskAndAdd()
+        {
+            var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
+            var file = Path.Combine(dir, "CLAUDE.md");
+            try
+            {
+                var cur = File.Exists(file) ? File.ReadAllText(file, Encoding.UTF8) : "";
+                if (cur.Contains("【状態】"))
+                {
+                    MessageBox.Show("もう書いてあります。\n" + file, "おやすみパネル");
+                    return;
+                }
+                var ok = MessageBox.Show(
+                    "このPCの Claude の共通ルールに、次の決まりを書き足します。\n" +
+                    "これから作るチャットも含めて、このPCの全チャットに効きます。\n\n" + Text.Trim() + "\n\n書き足す場所: " + file,
+                    "おやすみパネル", MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
+                if (ok != DialogResult.OK) return;
+                Directory.CreateDirectory(dir);
+                File.WriteAllText(file, cur + (cur.Length > 0 && !cur.EndsWith("\n") ? "\r\n" : "") + Text, new UTF8Encoding(false));
+                MessageBox.Show("書き足しました。これから始めるチャットから効きます（いま開いているチャットは、開き直すと効きます）。", "おやすみパネル");
+            }
+            catch (Exception ex) { MessageBox.Show("書き足せませんでした: " + ex.Message, "おやすみパネル"); }
+        }
+    }
+
     static class WorkBoard
     {
         public class Row
@@ -1126,13 +1162,13 @@ namespace Oyasumi
         {
             switch (shown)
             {
-                case "作業中": case "動いている": return Red;
+                case "作業中": case "動いている": case "バックグラウンドで作業中": return Red;
                 case "返事待ち": return Yellow;
                 case "完了": return Green;
                 default: return Gray;
             }
         }
-        static int RankOf(string shown) { return shown == "作業中" || shown == "動いている" ? 0 : shown == "返事待ち" ? 1 : shown == "完了" ? 2 : 3; }
+        static int RankOf(string shown) { return shown == "作業中" || shown == "動いている" || shown == "バックグラウンドで作業中" ? 0 : shown == "返事待ち" ? 1 : shown == "完了" ? 2 : 3; }
 
         public static Result Collect()
         {
@@ -1189,7 +1225,8 @@ namespace Oyasumi
         {
             var js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
             var lines = TailLines(path, 600000);
-            string title = null, lastKind = null;
+            string title = null;
+            bool active = false;   // 最後のやりとりが「返事の途中」（ツール実行中・考え中）か
             string[] status = null; // state, prog, desc, ts
             bool lastKindFound = false;
             for (int i = lines.Count - 1; i >= 0; i--)
@@ -1209,21 +1246,12 @@ namespace Oyasumi
                 if (type != "assistant" && type != "user") continue;
                 var msg = o.ContainsKey("message") ? o["message"] as Dictionary<string, object> : null;
                 var content = msg != null && msg.ContainsKey("content") ? msg["content"] as object[] : null;
-                if (wantKind)
+                if (wantKind && !(o.ContainsKey("isMeta") && o["isMeta"] is bool && (bool)o["isMeta"]))
                 {
-                    if (type == "user") { lastKind = "user"; lastKindFound = true; }
-                    else if (content != null)
-                    {
-                        bool tool = false, text = false;
-                        foreach (var c in content)
-                        {
-                            var d = c as Dictionary<string, object>;
-                            if (d == null) continue;
-                            var t = Str(d, "type");
-                            if (t == "tool_use") tool = true; else if (t == "text") text = true;
-                        }
-                        if (tool || text) { lastKind = tool ? "tool" : "text"; lastKindFound = true; }
-                    }
+                    // Claude の画面で「○○中…」と出ている間は、最後の返事が end_turn で終わっていない
+                    if (type == "assistant") { var sr = msg != null ? Str(msg, "stop_reason") : null; active = sr != "end_turn" && sr != "stop_sequence"; }
+                    else active = !line.Contains("[Request interrupted") && !line.Contains("<local-command-stdout>") && !line.Contains("<command-name>");   // 送った直後・ツールの結果が返った直後
+                    lastKindFound = true;
                 }
                 if (wantStatus && type == "assistant" && content != null)
                 {
@@ -1240,12 +1268,15 @@ namespace Oyasumi
                 if (status != null && title != null && lastKindFound) break;
             }
             if (title == null) title = FindTitleNearTop(path, js);
-            if (status == null && title == null) return null;
-            var name = title ?? Path.GetFileNameWithoutExtension(path).Substring(0, 8);
-            if (name.StartsWith("【") && status == null) return null; // 予約作業の自動チャットで状態行がないもの
-            bool moving = (now - mt).TotalSeconds < 180 && (lastKind == "tool" || lastKind == "user");
+            if (status == null && title == null && !active) return null;
+            var fileId = Path.GetFileNameWithoutExtension(path);
+            var name = title ?? (fileId.Length > 8 ? fileId.Substring(0, 8) : fileId);
+            // 途中のまま30分以上記録が増えていなければ、閉じられたものとみなす
+            bool working = active && (now - mt).TotalMinutes < 30;
+            bool background = !working && (now - mt).TotalHours < 6 && CountBackground(lines) > 0;
+            if (name.StartsWith("【") && status == null && !working && !background) return null;
             var state = status != null ? status[0] : "不明";
-            var shown = moving ? "動いている" : state;
+            var shown = working ? "作業中" : background ? "バックグラウンドで作業中" : state;
             var meta = new StringBuilder();
             if (status != null && status[1].Length > 0) meta.Append(status[1]).Append("　");
             if (status != null && status[3] != null) meta.Append("報告 ").Append(FmtTs(status[3])).Append("／");
@@ -1254,9 +1285,35 @@ namespace Oyasumi
             {
                 Name = name, Shown = shown, Source = "このPC",
                 Label = shown == state ? shown : shown + "（最後の報告: " + state + "）",
-                Desc = status != null ? status[2] : "状態の行がまだない",
+                Desc = status != null ? status[2] : working ? "作業中（状態の行はまだない）" : "状態の行がまだない",
                 Meta = meta.ToString(), Color = ColorOf(shown), Rank = RankOf(shown), Updated = mt,
             };
+        }
+
+        // 裏で動かしている作業（バックグラウンドのコマンドやサブエージェント）のうち、終わりの知らせがまだ来ていない数
+        static int CountBackground(List<string> lines)
+        {
+            int pending = 0;
+            foreach (var line in lines)
+            {
+                if (line.Contains("\"isSidechain\":true")) continue;
+                if (line.Contains("\"type\":\"assistant\""))
+                {
+                    pending += Count(line, "\"run_in_background\":true");
+                    // サブエージェントは既定で裏で動く（run_in_background:false のときだけ待つ）
+                    int agents = Count(line, "\"name\":\"Agent\"") + Count(line, "\"name\":\"Task\"");
+                    pending += Math.Max(0, agents - Count(line, "\"run_in_background\":false"));
+                }
+                else if (line.Contains("\"type\":\"user\""))
+                    pending = Math.Max(0, pending - Count(line, "<task-notification>"));
+            }
+            return pending;
+        }
+        static int Count(string s, string w)
+        {
+            int n = 0, i = 0;
+            while ((i = s.IndexOf(w, i, StringComparison.Ordinal)) >= 0) { n++; i += w.Length; }
+            return n;
         }
 
         static string FindTitleNearTop(string path, JavaScriptSerializer js)
