@@ -22,8 +22,23 @@ namespace Oyasumi
         const string MutexName = @"Local\Oyasumi_SingleInstance";
 
         [STAThread]
+        // .NET 4.6.2 以降なら、260文字を超える場所名も読めるようにする（古い仕組みだと例外になる）
+        static void AllowLongPaths()
+        {
+            try
+            {
+                var t = Type.GetType("System.AppContext");
+                var m = t == null ? null : t.GetMethod("SetSwitch", new[] { typeof(string), typeof(bool) });
+                if (m == null) return;
+                m.Invoke(null, new object[] { "Switch.System.IO.UseLegacyPathHandling", false });
+                m.Invoke(null, new object[] { "Switch.System.IO.BlockLongPaths", false });
+            }
+            catch { }
+        }
+
         static void Main(string[] args)
         {
+            AllowLongPaths();
             bool wantNight = false;
             foreach (var a in args)
             {
@@ -646,7 +661,7 @@ namespace Oyasumi
     // ---------------------------------------------------------------- 自動更新 (GitHub から最新版を取ってきて入れ替える)
     static class Updater
     {
-        public const string Version = "2026.12.16.2";   // 新しい版を出すたびに上げる (version.txt と同じにする)
+        public const string Version = "2026.12.16.3";   // 新しい版を出すたびに上げる (version.txt と同じにする)
         const string RawBase = "https://raw.githubusercontent.com/AIuseapp/oyasumi-panel/main/";
         static readonly string[] Files = { "Oyasumi.cs", "install.ps1", "uninstall.ps1", "Oyasumi.ico" };
 
@@ -1123,7 +1138,7 @@ namespace Oyasumi
         {
             var r = new Result();
             var notes = new List<string>();
-            try { ReadLocal(r.Rows); } catch (Exception ex) { notes.Add("このPC: " + ex.Message); }
+            try { ReadLocal(r.Rows, notes); } catch (Exception ex) { notes.Add("このPC: " + ex.Message); }
             try { var n = ReadOldPc(r.Rows); if (n != null) notes.Add(n); } catch (Exception ex) { notes.Add("旧PC: " + ex.Message); }
             // 同じ名前のチャットが何行もあるとき (予約作業が回るたびに新しいチャットができる等) は、いちばん新しい1行だけ残す
             var newest = new Dictionary<string, Row>();
@@ -1140,21 +1155,34 @@ namespace Oyasumi
         }
 
         // ---- このPCのチャット
-        static void ReadLocal(List<Row> rows)
+        static void ReadLocal(List<Row> rows, List<string> notes)
         {
             var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", "projects");
             if (!Directory.Exists(root)) return;
+            // 長い場所名（260文字超）でも読めるよう、Windowsでは \\?\ を付けて開く
+            if (Path.DirectorySeparatorChar == '\\' && !root.StartsWith(@"\\?\")) root = @"\\?\" + root;
             var now = DateTime.Now;
-            foreach (var dir in Directory.GetDirectories(root))
+            int failed = 0; string firstErr = null;
+            string[] dirs;
+            try { dirs = Directory.GetDirectories(root); } catch (Exception ex) { notes.Add("このPC: " + ex.Message); return; }
+            foreach (var dir in dirs)
             {
-                foreach (var path in Directory.GetFiles(dir, "*.jsonl"))
+                string[] files;
+                try { files = Directory.GetFiles(dir, "*.jsonl"); }
+                catch (Exception ex) { failed++; if (firstErr == null) firstErr = ex.Message; continue; }
+                foreach (var path in files)
                 {
-                    var mt = File.GetLastWriteTime(path);
-                    if ((now - mt).TotalDays >= Days) continue;
-                    var row = ScanJsonl(path, mt, now);
-                    if (row != null) rows.Add(row);
+                    try
+                    {
+                        var mt = File.GetLastWriteTime(path);
+                        if ((now - mt).TotalDays >= Days) continue;
+                        var row = ScanJsonl(path, mt, now);
+                        if (row != null) rows.Add(row);
+                    }
+                    catch (Exception ex) { failed++; if (firstErr == null) firstErr = ex.Message; }
                 }
             }
+            if (failed > 0) notes.Add("このPC: " + failed + "件 読めなかった（" + firstErr + "）");
         }
 
         static Row ScanJsonl(string path, DateTime mt, DateTime now)
